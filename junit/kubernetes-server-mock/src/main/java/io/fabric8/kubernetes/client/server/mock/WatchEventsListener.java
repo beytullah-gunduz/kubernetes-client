@@ -34,7 +34,6 @@ import java.util.List;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -48,14 +47,22 @@ class WatchEventsListener extends WebSocketListener {
   private final Set<WatchEventsListener> watchEventListenerList;
   private final Logger logger;
   private final Consumer<WatchEventsListener> onOpenAction;
-  // Guards open and pendingMessages so the buffer-vs-drain handoff in onOpen is atomic
-  // with respect to concurrent sendWebSocketResponse calls (#7867).
+
+  private enum State {
+    // Until onOpen has populated webSocketRef, outgoing events are buffered instead of
+    // scheduled: a scheduled task would otherwise dereference a null webSocketRef and the
+    // resulting NPE would be silently swallowed by the executor, dropping the event (#7867).
+    PENDING,
+    OPEN,
+    // The watch is gone and the executor is shut down: nothing is scheduled any more.
+    CLOSED
+  }
+
+  // Guards state, pendingMessages and every executor.schedule call, so that the
+  // buffer-vs-drain handoff in onOpen (#7867) and the shutdown in terminate() are atomic
+  // with respect to concurrent sendWebSocketResponse calls.
   private final Object sendLock = new Object();
-  // false until onOpen has populated webSocketRef. While false, outgoing events are
-  // buffered instead of scheduled: a scheduled task would otherwise dereference a null
-  // webSocketRef and the resulting NPE would be silently swallowed by the executor,
-  // dropping the event.
-  private boolean open;
+  private State state = State.PENDING;
   private final Queue<WebSocketMessage> pendingMessages = new ArrayDeque<>();
 
   public WatchEventsListener(Context context, AttributeSet attributeSet, final Set<WatchEventsListener> watchEventListenerList,
@@ -76,7 +83,9 @@ class WatchEventsListener extends WebSocketListener {
     webSocketRef.set(webSocket);
     final List<WebSocketMessage> buffered;
     synchronized (sendLock) {
-      open = true;
+      if (state == State.PENDING) {
+        state = State.OPEN;
+      }
       buffered = new ArrayList<>(pendingMessages);
       pendingMessages.clear();
     }
@@ -86,7 +95,9 @@ class WatchEventsListener extends WebSocketListener {
     // Replay events that arrived before the WebSocket was available (#7867). Scheduling
     // them after the initial sync preserves the ADDED-before-MODIFIED ordering on the
     // single-threaded executor.
-    buffered.forEach(this::scheduleSend);
+    synchronized (sendLock) {
+      buffered.forEach(this::scheduleSend);
+    }
   }
 
   @Override
@@ -94,34 +105,20 @@ class WatchEventsListener extends WebSocketListener {
     // Queue the close behind any pending sends so events scheduled before the
     // client-initiated WebSocket close are not lost when the Vert.x event loop
     // processes the close ahead of the executor draining its queue (#7857).
-    try {
-      executor.schedule(() -> {
-        WebSocket ws = webSocketRef.get();
-        if (ws != null) {
-          ws.close(code, reason);
-        }
-      }, 0L, TimeUnit.SECONDS);
-    } catch (RejectedExecutionException e) {
-      // Executor already shut down by an earlier onClosed/onFailure; the socket is
-      // gone and any pending events have been drained or dropped. Mirrors the
-      // defensive pattern in WebSocketSession#send (#7841).
-      logger.debug("Skipping queued close: executor already shut down ({})", e.getMessage());
+    synchronized (sendLock) {
+      if (state != State.CLOSED) {
+        executor.schedule(() -> closeSocket(code, reason), 0L, TimeUnit.SECONDS);
+      }
     }
   }
 
   @Override
   public void onClosed(WebSocket webSocket, int code, String reason) {
-    if (webSocketRef.get() != null) {
-      webSocketRef.get().close(code, reason);
-    }
-    executor.shutdown();
     try {
-      executor.awaitTermination(1, TimeUnit.MINUTES);
-    } catch (InterruptedException e) {
-      logger.debug("Interrupted waiting for the executor service to shutdown: {}", e.getMessage());
-      Thread.currentThread().interrupt();
+      closeSocket(code, reason);
+    } finally {
+      terminate();
     }
-    watchEventListenerList.remove(this);
   }
 
   @Override
@@ -129,13 +126,30 @@ class WatchEventsListener extends WebSocketListener {
     // Abnormal termination: transport is already broken, so deliberately do NOT
     // route the close through the executor (see onClosing). Any queued events
     // could not be delivered anyway.
-    webSocket.close(1000, t.getMessage());
-    executor.shutdown();
     try {
-      executor.awaitTermination(1, TimeUnit.MINUTES);
-    } catch (InterruptedException e) {
-      logger.debug("Interrupted waiting for the executor service to shutdown: {}", e.getMessage());
-      Thread.currentThread().interrupt();
+      webSocket.close(1000, t.getMessage());
+    } finally {
+      terminate();
+    }
+  }
+
+  private void closeSocket(int code, String reason) {
+    final WebSocket ws = webSocketRef.get();
+    if (ws != null) {
+      ws.close(code, reason);
+    }
+  }
+
+  // onClosed and onFailure are dispatched on the Vert.x event loop. Do NOT await the
+  // executor's termination here: an in-flight send blocks in VertxMockWebSocket#awaitWrite
+  // until its write Future completes, and that completion runs on this very event loop, so
+  // awaiting would stall the loop, and every other connection it serves, until the write
+  // timed out. shutdown() alone still lets already-queued sends (and the close queued by
+  // onClosing, #7857) run.
+  private void terminate() {
+    synchronized (sendLock) {
+      state = State.CLOSED;
+      executor.shutdown();
     }
     watchEventListenerList.remove(this);
   }
@@ -144,18 +158,20 @@ class WatchEventsListener extends WebSocketListener {
     WebSocketMessage message = toWebSocketMessage(context,
         new WatchEvent(Serialization.unmarshal(object, GenericKubernetesResource.class), action.name()));
     synchronized (sendLock) {
-      if (!open) {
-        // WebSocket not yet available: buffer the event until onOpen drains it, instead
-        // of scheduling a send that would NPE on the null webSocketRef and be dropped (#7867).
+      if (state == State.PENDING) {
         pendingMessages.add(message);
-        return;
+      } else {
+        scheduleSend(message);
       }
     }
-    scheduleSend(message);
   }
 
+  // Callers hold sendLock. A CLOSED listener can still be handed an event by the CRUD
+  // dispatcher, which iterates a snapshot of the listeners: the event has no recipient.
   private void scheduleSend(WebSocketMessage message) {
-    executor.schedule(() -> webSocketRef.get().send(message.getBody()), message.getDelay(), TimeUnit.SECONDS);
+    if (state == State.OPEN) {
+      executor.schedule(() -> webSocketRef.get().send(message.getBody()), message.getDelay(), TimeUnit.SECONDS);
+    }
   }
 
   private static WebSocketMessage toWebSocketMessage(Context context, Object content) {

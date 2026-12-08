@@ -16,13 +16,13 @@
 package io.fabric8.kubernetes.client.server.mock;
 
 import io.fabric8.kubernetes.client.Watcher;
-import io.fabric8.kubernetes.client.utils.Serialization;
-import io.fabric8.mockwebserver.Context;
-import io.fabric8.mockwebserver.crud.AttributeSet;
+import io.fabric8.kubernetes.client.server.mock.WatchEventsListenerFixtures.TerminationCallback;
 import io.fabric8.mockwebserver.http.RecordedRequest;
 import io.fabric8.mockwebserver.http.WebSocket;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.slf4j.LoggerFactory;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -32,7 +32,10 @@ import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import static io.fabric8.kubernetes.client.server.mock.WatchEventsListenerFixtures.newListener;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WatchEventsListenerTest {
 
@@ -42,12 +45,7 @@ class WatchEventsListenerTest {
   // on the Vert.x event loop, racing past any sends still sitting in the executor.
   @Test
   void onClosingDrainsPendingSendsBeforeClose() throws Exception {
-    final Context context = new Context(Serialization.jsonMapper());
-    final Set<WatchEventsListener> registry = new CopyOnWriteArraySet<>();
-    final WatchEventsListener listener = new WatchEventsListener(
-        context, new AttributeSet(), registry,
-        LoggerFactory.getLogger(WatchEventsListenerTest.class), l -> {
-        });
+    final WatchEventsListener listener = newListener(new CopyOnWriteArraySet<>());
 
     final List<String> operations = Collections.synchronizedList(new ArrayList<>());
     final CountDownLatch firstSendStarted = new CountDownLatch(1);
@@ -139,12 +137,8 @@ class WatchEventsListenerTest {
   // initial ADDED before the buffered MODIFIED.
   @Test
   void eventBufferedBeforeOnOpenIsReplayedAfterInitialSync() throws Exception {
-    final Context context = new Context(Serialization.jsonMapper());
-    final Set<WatchEventsListener> registry = new CopyOnWriteArraySet<>();
     // onOpenAction mirrors the dispatcher's initial sync: a single ADDED for "initial-sync".
-    final WatchEventsListener listener = new WatchEventsListener(
-        context, new AttributeSet(), registry,
-        LoggerFactory.getLogger(WatchEventsListenerTest.class),
+    final WatchEventsListener listener = newListener(new CopyOnWriteArraySet<>(),
         l -> l.sendWebSocketResponse("{\"metadata\":{\"name\":\"initial-sync\"}}", Watcher.Action.ADDED));
 
     final List<String> sends = Collections.synchronizedList(new ArrayList<>());
@@ -195,5 +189,71 @@ class WatchEventsListenerTest {
     } finally {
       listener.onClosed(ws, 1000, "test cleanup");
     }
+  }
+
+  // The CRUD dispatcher iterates a snapshot of the registered listeners, so it can still hand
+  // an event to a listener whose watch was just closed and whose executor is shut down. That
+  // event has no recipient: it must be skipped, not fail the CRUD request that produced it.
+  @ParameterizedTest(name = "{0}")
+  @EnumSource(TerminationCallback.class)
+  @DisplayName("an event sent to a listener whose watch has ended is skipped without throwing")
+  void sendWebSocketResponseAfterTerminationDoesNotThrow(TerminationCallback callback) {
+    final WatchEventsListener listener = newListener(new CopyOnWriteArraySet<>());
+    final List<String> sends = Collections.synchronizedList(new ArrayList<>());
+    final WebSocket ws = recordingWebSocket(sends, false);
+    listener.onOpen(ws, null);
+    callback.invoke(listener, ws);
+
+    assertThatCode(() -> listener.sendWebSocketResponse("{\"metadata\":{\"name\":\"late\"}}", Watcher.Action.ADDED))
+        .doesNotThrowAnyException();
+    assertThat(sends).isEmpty();
+  }
+
+  // If closing the socket throws, the listener must still shut its executor down and leave
+  // the registry: otherwise its non-daemon thread leaks and a dead watch keeps receiving events.
+  @ParameterizedTest(name = "{0}")
+  @EnumSource(TerminationCallback.class)
+  @DisplayName("a termination callback still shuts the listener down when closing the socket throws")
+  void terminationRunsEvenWhenClosingTheSocketThrows(TerminationCallback callback) {
+    final Set<WatchEventsListener> registry = new CopyOnWriteArraySet<>();
+    final WatchEventsListener listener = newListener(registry);
+    registry.add(listener);
+    final List<String> sends = Collections.synchronizedList(new ArrayList<>());
+    final WebSocket ws = recordingWebSocket(sends, true);
+    listener.onOpen(ws, null);
+
+    assertThatThrownBy(() -> callback.invoke(listener, ws)).hasMessage("close failed");
+
+    assertThat(registry).doesNotContain(listener);
+    listener.sendWebSocketResponse("{\"metadata\":{\"name\":\"late\"}}", Watcher.Action.ADDED);
+    assertThat(sends).isEmpty();
+  }
+
+  private static WebSocket recordingWebSocket(List<String> sends, boolean closeThrows) {
+    return new WebSocket() {
+      @Override
+      public RecordedRequest request() {
+        return null;
+      }
+
+      @Override
+      public boolean send(String text) {
+        sends.add(text);
+        return true;
+      }
+
+      @Override
+      public boolean send(byte[] bytes) {
+        return true;
+      }
+
+      @Override
+      public boolean close(int code, String reason) {
+        if (closeThrows) {
+          throw new IllegalStateException("close failed");
+        }
+        return true;
+      }
+    };
   }
 }
